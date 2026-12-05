@@ -1,5 +1,11 @@
 # Astral Survey
 
+[![make.fun · best-space-exploration-game-20261204-1200](https://make.fun/badge/best-space-exploration-game-20261204-1200.svg)](https://make.fun/bounty/best-space-exploration-game-20261204-1200?utm_source=github&utm_medium=readme&utm_campaign=best-space-exploration-game-20261204-1200)
+[![rank](https://make.fun/badge/best-space-exploration-game-20261204-1200/hongvi8876/astral-survey/rank.svg)](https://make.fun/bounty/best-space-exploration-game-20261204-1200/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=best-space-exploration-game-20261204-1200)
+[![reward](https://make.fun/badge/best-space-exploration-game-20261204-1200/hongvi8876/astral-survey/reward.svg)](https://make.fun/bounty/best-space-exploration-game-20261204-1200?utm_source=github&utm_medium=readme&utm_campaign=best-space-exploration-game-20261204-1200)
+
+Entered in the [best space exploration game bounty](https://make.fun/bounty/best-space-exploration-game-20261204-1200) on [make.fun](https://make.fun/).
+
 A 2D top-down space exploration game. Pilot a survey ship across a star
 map, scan 8 sites, and dock at Harborlight Station before the 180-second
 mission clock runs out. Scanning the First Light Beacon reveals a hidden
