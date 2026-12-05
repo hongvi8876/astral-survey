@@ -1,78 +1,105 @@
-// Every sound the game makes, synthesized with WebAudio: no audio files, nothing loaded.
-// The context is created on the first user gesture, so a silent page never complains.
-export function createAudio() {
-  let context = null;
-  let muted = false;
+// Synthesised sound effects with WebAudio — no audio files.
+// Everything is guarded: no context exists until the player first
+// interacts, and every call is a no-op when muted or unavailable.
 
-  function ensure() {
-    if (context !== null) return context;
-    try {
-      const AudioContext = window.AudioContext || window.webkitAudioContext;
-      if (!AudioContext) return null;
-      context = new AudioContext();
-    } catch {
-      context = null;
-    }
-    return context;
+let ctx = null;
+let muted = false;
+
+export function setMuted(value) {
+  muted = !!value;
+}
+
+export function isMuted() {
+  return muted;
+}
+
+// Call from a user gesture (keydown / click) so the browser allows audio.
+export function ensureAudio() {
+  if (ctx || muted) return;
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    ctx = new AC();
+  } catch (err) {
+    ctx = null;
   }
+}
 
-  function tone(startFreq, endFreq, seconds, type, volume, delay) {
-    if (muted) return;
-    const ctx = ensure();
-    if (ctx === null) return;
-    try {
-      if (ctx.state === 'suspended') void ctx.resume();
-      const at = ctx.currentTime + (delay || 0);
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = type || 'sine';
-      osc.frequency.setValueAtTime(startFreq, at);
-      osc.frequency.exponentialRampToValueAtTime(Math.max(1, endFreq), at + seconds);
-      gain.gain.setValueAtTime(volume || 0.12, at);
-      gain.gain.exponentialRampToValueAtTime(0.001, at + seconds);
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.start(at);
-      osc.stop(at + seconds + 0.02);
-    } catch {
-      // Sound is decoration: a failure here never breaks the game.
-    }
+function tone(freq, dur, type, gain, when = 0, slideTo = 0) {
+  if (!ctx || muted) return;
+  try {
+    const t0 = ctx.currentTime + when;
+    const osc = ctx.createOscillator();
+    const amp = ctx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, t0);
+    if (slideTo > 0) osc.frequency.exponentialRampToValueAtTime(slideTo, t0 + dur);
+    amp.gain.setValueAtTime(0.0001, t0);
+    amp.gain.exponentialRampToValueAtTime(gain, t0 + 0.02);
+    amp.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    osc.connect(amp);
+    amp.connect(ctx.destination);
+    osc.start(t0);
+    osc.stop(t0 + dur + 0.05);
+  } catch (err) {
+    // Audio must never break the game.
   }
+}
 
-  return {
-    unlock() {
-      ensure();
-    },
-    toggleMuted() {
-      muted = !muted;
-      return muted;
-    },
-    isMuted() {
-      return muted;
-    },
-    /** A short ping when a scan answers. */
-    scan() {
-      tone(880, 1320, 0.18, 'sine', 0.1);
-    },
-    /** Two bright notes when a site is discovered. */
-    discover() {
-      tone(523.25, 523.25, 0.14, 'triangle', 0.12);
-      tone(783.99, 783.99, 0.22, 'triangle', 0.12, 0.12);
-    },
-    /** A soft clunk when the ship docks. */
-    dock() {
-      tone(180, 120, 0.12, 'square', 0.06);
-    },
-    /** A rising arpeggio for a completed survey. */
-    win() {
-      tone(523.25, 523.25, 0.16, 'triangle', 0.12);
-      tone(659.25, 659.25, 0.16, 'triangle', 0.12, 0.14);
-      tone(783.99, 783.99, 0.16, 'triangle', 0.12, 0.28);
-      tone(1046.5, 1046.5, 0.3, 'triangle', 0.12, 0.42);
-    },
-    /** A low fall for a lost ship. */
-    lose() {
-      tone(330, 110, 0.5, 'sawtooth', 0.07);
-    },
-  };
+// Short blip while a scan channels.
+export function playScanTick() {
+  tone(880, 0.07, 'sine', 0.05);
+}
+
+// Two-note chime when a survey completes.
+export function playDiscovery() {
+  tone(523.25, 0.16, 'sine', 0.12);
+  tone(783.99, 0.28, 'sine', 0.12, 0.12);
+}
+
+// Soft clunk when docking.
+export function playDock() {
+  tone(180, 0.14, 'triangle', 0.14, 0, 120);
+  tone(320, 0.1, 'sine', 0.08, 0.05);
+}
+
+// Rising arpeggio for the win.
+export function playWin() {
+  [523.25, 659.25, 783.99, 1046.5].forEach((f, i) => tone(f, 0.3, 'sine', 0.12, i * 0.13));
+}
+
+// Low falling tone for the loss.
+export function playLose() {
+  tone(330, 0.5, 'sawtooth', 0.07, 0, 110);
+  tone(165, 0.7, 'triangle', 0.1, 0.15, 82);
+}
+
+// Quiet UI click.
+export function playClick() {
+  tone(660, 0.05, 'square', 0.03);
+}
+
+export function playEvent(name) {
+  switch (name) {
+    case 'scan-tick':
+      playScanTick();
+      break;
+    case 'discovery':
+      playDiscovery();
+      break;
+    case 'dock':
+      playDock();
+      break;
+    case 'win':
+      playWin();
+      break;
+    case 'lose':
+      playLose();
+      break;
+    case 'click':
+      playClick();
+      break;
+    default:
+      break;
+  }
 }

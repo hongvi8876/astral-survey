@@ -1,408 +1,432 @@
-// The game's rules and state, with no drawing and no browser in it: the ship, the star
-// system, scanning, fuel, the mission clock and the discovery log. step() advances one fixed
-// step and returns what happened as bit flags, so the caller can react without the world
-// knowing about screens or sound. Nothing here allocates after createWorld returns.
-import { BODIES, DOCK_REACH, DOCK_SPEED, FIELD, FUEL, MISSION, SCAN_CHANNEL, SCAN_COOLDOWN, SCAN_REACH, SHIP, SITE_KINDS, SUN } from './config.js';
+// Astral Survey — simulation state, physics step, scan, dock, win/lose.
+// Pure logic: no DOM, no canvas. The renderer only reads this state.
 
-export const EVENT_SCAN = 1;
-export const EVENT_DISCOVER = 2;
-export const EVENT_DOCK = 4;
-export const EVENT_OVER = 8;
-export const EVENT_LOW_FUEL = 16;
-export const EVENT_WIN = 32;
+import {
+  BODIES,
+  SITE_IDS,
+  SUN_X,
+  SUN_Y,
+  SHIP_RADIUS,
+  SHIP_ACCEL,
+  SHIP_DRAG,
+  SHIP_MAX_SPEED,
+  SHIP_TURN_RATE,
+  FUEL_MAX,
+  FUEL_BURN,
+  FUEL_REFILL,
+  CLOCK_START,
+  SCAN_REACH,
+  SCAN_CHANNEL,
+  SCAN_COOLDOWN,
+  DOCK_REACH,
+  DOCK_MAX_SPEED,
+  STRANDED_SPEED,
+  scoreOf,
+} from './config.js';
 
-function distance(ax, ay, bx, by) {
-  const dx = bx - ax;
-  const dy = by - ay;
-  return Math.sqrt(dx * dx + dy * dy);
+const TAU = Math.PI * 2;
+
+function degToRad(deg) {
+  return (deg * Math.PI) / 180;
 }
 
-function speedOf(ship) {
-  return Math.sqrt(ship.vx * ship.vx + ship.vy * ship.vy);
+function clamp(value, min, max) {
+  return value < min ? min : value > max ? max : value;
 }
 
-export function createWorld(random) {
-  // px/py/pangle hold the ship's pose at the start of the current physics step, so the
-  // renderer can interpolate between steps and the motion stays smooth on any display.
-  const ship = { x: 0, y: 0, vx: 0, vy: 0, angle: -Math.PI / 2, thrusting: false, px: 0, py: 0, pangle: -Math.PI / 2 };
+// Shortest signed turn from `from` to `to`, in (-PI, PI].
+function angleDiff(from, to) {
+  let d = (to - from) % TAU;
+  if (d > Math.PI) d -= TAU;
+  if (d <= -Math.PI) d += TAU;
+  return d;
+}
+
+export function bodyPosition(body) {
+  if (body.kind === 'sun') return { x: SUN_X, y: SUN_Y };
+  const a = degToRad(body.angle);
+  return { x: SUN_X + body.orbit * Math.cos(a), y: SUN_Y + body.orbit * Math.sin(a) };
+}
+
+export function createWorld(seed = 1) {
   const bodies = BODIES.map((def) => ({
     ...def,
     x: 0,
     y: 0,
-    angle: def.angle,
-    startAngle: def.angle,
-    scanned: false,
+    surveyed: false,
     revealed: !def.hidden,
   }));
-  const particles = [];
-  for (let index = 0; index < 96; index += 1) {
-    particles.push({ active: false, x: 0, y: 0, vx: 0, vy: 0, life: 0, maxLife: 1, size: 2, color: '#ffb347' });
+  for (const body of bodies) {
+    const pos = bodyPosition(body);
+    body.x = pos.x;
+    body.y = pos.y;
   }
-  const state = {
-    ship,
-    bodies,
-    particles,
-    fuel: FUEL.start,
+  const home = bodies.find((b) => b.id === 'home');
+  const world = {
+    seed,
+    phase: 'title', // title | playing | paused | won | lost
+    time: 0, // elapsed wall time in the current phase, seconds
+    clock: CLOCK_START,
+    fuel: FUEL_MAX,
     ore: 0,
-    timeLeft: MISSION.timeLimit,
-    elapsed: 0,
-    discovered: 0,
-    status: 'playing',
-    score: 0,
+    bodies,
+    ship: {
+      x: home.x + home.r + 34,
+      y: home.y,
+      px: home.x + home.r + 34,
+      py: home.y,
+      vx: 0,
+      vy: 0,
+      angle: Math.PI, // facing back toward the station
+      pangle: Math.PI,
+      thrusting: false,
+      thrustPower: 0, // 0..1, how much of the burn is aligned with the turn
+      waypoint: null,
+    },
+    scan: { targetId: null, progress: 0, cooldown: 0 },
+    scanTarget: null, // body currently in scan range (for the hint)
+    dockedId: null,
     log: [],
-    scanCooldown: 0,
-    scanFlash: null,
-    scanTarget: null,
-    scanProgress: 0,
-    docked: null,
+    particles: [],
+    flash: null, // expanding ring after a completed survey
+    events: [], // sound cues for the boot code to play
+    loseReason: '',
+    score: 0,
+    best: 0,
+    muted: false,
   };
-  let lowFuelWarned = false;
-
-  function bodyById(id) {
-    for (let index = 0; index < bodies.length; index += 1) {
-      if (bodies[index].id === id) return bodies[index];
-    }
-    return null;
+  try {
+    world.best = Number(window.localStorage.getItem('astral-survey-best') || 0) || 0;
+  } catch (err) {
+    world.best = 0;
   }
+  addLog(world, 'Survey ship ready. Dock at Harborlight to refuel.');
+  addLog(world, 'Scan 8 sites, then dock home to complete the mission.');
+  return world;
+}
 
-  function placeBodies() {
-    for (const body of bodies) {
-      body.x = SUN.x + body.orbit * Math.cos(body.angle);
-      body.y = SUN.y + body.orbit * Math.sin(body.angle);
-    }
+export function surveyedCount(world) {
+  let n = 0;
+  for (const id of SITE_IDS) {
+    const body = world.bodies.find((b) => b.id === id);
+    if (body && body.surveyed) n += 1;
   }
+  return n;
+}
 
-  function addLog(text) {
-    state.log.push({ t: state.elapsed, text });
-    if (state.log.length > 40) state.log.shift();
-  }
+export function bodyById(world, id) {
+  return world.bodies.find((b) => b.id === id) || null;
+}
 
-  function freeParticle() {
-    for (let index = 0; index < particles.length; index += 1) {
-      if (!particles[index].active) return particles[index];
-    }
-    return null;
-  }
+// A body the player may scan: a site or the beacon, revealed, not yet surveyed.
+// Stations and depots are never scannable.
+export function isScannable(body) {
+  if (!body) return false;
+  if (body.kind === 'station' || body.kind === 'depot' || body.kind === 'sun') return false;
+  if (!body.revealed) return false;
+  if (body.surveyed) return false;
+  return true;
+}
 
-  function spawnExhaust() {
-    const back = ship.angle + Math.PI;
-    for (let count = 0; count < 2; count += 1) {
-      const p = freeParticle();
-      if (p === null) return;
-      const spread = (random() - 0.5) * 0.9;
-      const speed = 60 + random() * 60;
-      p.active = true;
-      p.x = ship.x + Math.cos(back) * (SHIP.radius + 2);
-      p.y = ship.y + Math.sin(back) * (SHIP.radius + 2);
-      p.vx = ship.vx * 0.4 + Math.cos(back + spread) * speed;
-      p.vy = ship.vy * 0.4 + Math.sin(back + spread) * speed;
-      p.life = 0.35 + random() * 0.25;
-      p.maxLife = p.life;
-      p.size = 2 + random() * 2;
-      p.color = random() < 0.5 ? '#ffb347' : '#fff3b0';
-    }
-  }
-
-  function spawnBurst(x, y, color) {
-    for (let count = 0; count < 14; count += 1) {
-      const p = freeParticle();
-      if (p === null) return;
-      const a = random() * Math.PI * 2;
-      const speed = 40 + random() * 120;
-      p.active = true;
-      p.x = x;
-      p.y = y;
-      p.vx = Math.cos(a) * speed;
-      p.vy = Math.sin(a) * speed;
-      p.life = 0.5 + random() * 0.5;
-      p.maxLife = p.life;
-      p.size = 2 + random() * 2;
-      p.color = color;
+export function nearestDiscoveryTarget(world) {
+  const ship = world.ship;
+  let bestBody = null;
+  let bestDist = Infinity;
+  for (const body of world.bodies) {
+    if (!isScannable(body)) continue;
+    const d = Math.hypot(body.x - ship.x, body.y - ship.y);
+    if (d < bestDist) {
+      bestDist = d;
+      bestBody = body;
     }
   }
+  return bestBody;
+}
 
-  function reset() {
-    const home = bodyById('home');
-    for (const body of bodies) {
-      body.angle = body.startAngle;
-      body.scanned = false;
-      body.revealed = !body.hidden;
-    }
-    placeBodies();
-    ship.x = home.x + 64;
-    ship.y = home.y;
-    ship.vx = 0;
-    ship.vy = 0;
-    ship.angle = -Math.PI / 2;
-    ship.thrusting = false;
-    ship.px = ship.x;
-    ship.py = ship.y;
-    ship.pangle = ship.angle;
-    for (const p of particles) p.active = false;
-    state.fuel = FUEL.start;
-    state.ore = 0;
-    state.timeLeft = MISSION.timeLimit;
-    state.elapsed = 0;
-    state.discovered = 0;
-    state.status = 'playing';
-    state.score = 0;
-    state.log.length = 0;
-    state.scanCooldown = 0;
-    state.scanFlash = null;
-    state.scanTarget = null;
-    state.scanProgress = 0;
-    state.docked = null;
-    lowFuelWarned = false;
-    addLog(`Mission: survey ${MISSION.sites} sites, then return to Harborlight.`);
+export function addLog(world, text) {
+  world.log.push({ t: world.time, text });
+  if (world.log.length > 40) world.log.splice(0, world.log.length - 40);
+}
+
+function spawnParticles(world, x, y, n, color, speed, life) {
+  for (let i = 0; i < n; i += 1) {
+    const a = Math.random() * TAU;
+    const s = speed * (0.4 + Math.random() * 0.8);
+    world.particles.push({
+      x,
+      y,
+      vx: Math.cos(a) * s,
+      vy: Math.sin(a) * s,
+      life: life * (0.6 + Math.random() * 0.7),
+      maxLife: life,
+      color,
+      size: 1 + Math.random() * 2,
+    });
   }
+}
 
-  /** The nearest revealed, unscanned body worth flying to: a survey site or the beacon. */
-  function nearestDiscoveryTarget() {
-    let best = null;
-    let bestDist = Infinity;
-    for (const body of bodies) {
-      if (!body.revealed || body.scanned) continue;
-      if (!SITE_KINDS.includes(body.kind) && body.kind !== 'beacon') continue;
-      const d = distance(ship.x, ship.y, body.x, body.y);
-      if (d < bestDist) {
-        bestDist = d;
-        best = body;
+function updateParticles(world, dt) {
+  for (const p of world.particles) {
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.vx *= Math.exp(-1.5 * dt);
+    p.vy *= Math.exp(-1.5 * dt);
+    p.life -= dt;
+  }
+  world.particles = world.particles.filter((p) => p.life > 0);
+  if (world.flash) {
+    world.flash.r += 260 * dt;
+    world.flash.alpha -= dt / 0.8;
+    if (world.flash.alpha <= 0) world.flash = null;
+  }
+}
+
+export function startMission(world) {
+  if (world.phase !== 'title' && world.phase !== 'won' && world.phase !== 'lost') return;
+  const fresh = createWorld(world.seed);
+  fresh.best = world.best;
+  fresh.muted = world.muted;
+  Object.keys(fresh).forEach((key) => {
+    world[key] = fresh[key];
+  });
+  world.phase = 'playing';
+  world.events.push('click');
+}
+
+function endMission(world, won, reason) {
+  world.phase = won ? 'won' : 'lost';
+  world.loseReason = won ? '' : reason;
+  if (won) {
+    world.score = scoreOf(world);
+    if (world.score > world.best) {
+      world.best = world.score;
+      try {
+        window.localStorage.setItem('astral-survey-best', String(world.best));
+      } catch (err) {
+        // Best score is a nicety, never a failure.
       }
     }
-    return best;
+    addLog(world, `Mission complete — score ${world.score}.`);
+    world.events.push('win');
+  } else {
+    addLog(world, `Mission failed — ${reason}.`);
+    world.events.push('lose');
+  }
+}
+
+// One fixed physics step. `input` is { mx, my, scan, confirm } where
+// mx/my is the wanted thrust direction (unit vector, or 0,0 for none).
+export function stepWorld(world, input, dt) {
+  world.time += dt;
+  updateParticles(world, dt);
+
+  if (world.phase === 'title') {
+    // Drift the planets slowly behind the title screen.
+    for (const body of world.bodies) {
+      if (body.kind === 'sun') continue;
+      body.angle += body.rate * dt;
+      const pos = bodyPosition(body);
+      body.x = pos.x;
+      body.y = pos.y;
+    }
+    return;
+  }
+  if (world.phase !== 'playing') return;
+
+  const ship = world.ship;
+
+  // Mission clock.
+  world.clock -= dt;
+  if (world.clock <= 0) {
+    world.clock = 0;
+    endMission(world, false, 'time ran out');
+    return;
   }
 
-  function nearestRefuel() {
-    let best = null;
-    let bestDist = Infinity;
-    for (const body of bodies) {
-      if (body.kind !== 'station' && body.kind !== 'depot') continue;
-      const d = distance(ship.x, ship.y, body.x, body.y);
-      if (d < bestDist) {
-        bestDist = d;
-        best = body;
-      }
-    }
-    return best;
+  // Planets drift on their orbits.
+  for (const body of world.bodies) {
+    if (body.kind === 'sun') continue;
+    body.angle += body.rate * dt;
+    const pos = bodyPosition(body);
+    body.x = pos.x;
+    body.y = pos.y;
   }
 
-  function inScanRange(body) {
-    return distance(ship.x, ship.y, body.x, body.y) <= body.radius + SCAN_REACH;
+  // Remember the previous pose for render interpolation.
+  ship.px = ship.x;
+  ship.py = ship.y;
+  ship.pangle = ship.angle;
+
+  // --- Steering: the nose turns gradually toward the wanted direction.
+  const wantThrust = input.mx !== 0 || input.my !== 0;
+  let wantedAngle = null;
+  if (wantThrust) {
+    wantedAngle = Math.atan2(input.my, input.mx);
+    const diff = angleDiff(ship.angle, wantedAngle);
+    const turn = clamp(diff, -SHIP_TURN_RATE * dt, SHIP_TURN_RATE * dt);
+    ship.angle += turn;
   }
 
-  /** Start scanning the nearest unscanned revealed body in range; 0 when none can be scanned. */
-  function tryScan() {
-    if (state.status !== 'playing' || state.scanCooldown > 0 || state.scanTarget !== null) return 0;
-    let target = null;
-    let bestDist = Infinity;
-    for (const body of bodies) {
-      if (!body.revealed || body.scanned) continue;
-      // Stations and depots are places to dock, not things to scan.
-      if (body.kind === 'station' || body.kind === 'depot') continue;
-      const d = distance(ship.x, ship.y, body.x, body.y);
-      if (d <= body.radius + SCAN_REACH && d < bestDist) {
-        bestDist = d;
-        target = body;
-      }
+  // --- Thrust along the facing, burning fuel. Only the component of the
+  // burn that is aligned with the wanted direction counts, so the ship
+  // turns its nose first and never burns away from where it wants to go.
+  // That keeps the flight smooth instead of circling the target.
+  ship.thrusting = false;
+  ship.thrustPower = 0;
+  if (wantThrust && wantedAngle !== null && world.fuel > 0) {
+    const align = Math.cos(angleDiff(ship.angle, wantedAngle));
+    const power = Math.max(0, align);
+    if (power > 0.05) {
+      ship.vx += Math.cos(ship.angle) * SHIP_ACCEL * power * dt;
+      ship.vy += Math.sin(ship.angle) * SHIP_ACCEL * power * dt;
+      world.fuel = Math.max(0, world.fuel - FUEL_BURN * power * dt);
+      ship.thrusting = true;
+      ship.thrustPower = power;
+      // A few exhaust sparkles from the engine nacelles.
+      const bx = ship.x - Math.cos(ship.angle) * 13;
+      const by = ship.y - Math.sin(ship.angle) * 13;
+      spawnParticles(world, bx, by, 1, '#ffb347', 40, 0.35);
     }
-    if (target === null) return 0;
-    state.scanTarget = target;
-    state.scanProgress = 0;
-    return EVENT_SCAN;
   }
 
-  /** Finish the scan the ship has been holding: the discovery lands now. */
-  function completeScan() {
-    const target = state.scanTarget;
-    state.scanTarget = null;
-    state.scanProgress = 0;
-    target.scanned = true;
-    state.scanCooldown = SCAN_COOLDOWN;
-    state.scanFlash = { body: target, t: 0.9 };
-    state.ore += target.ore;
-    spawnBurst(target.x, target.y, '#7ee8fa');
-    let events = EVENT_SCAN;
-    if (SITE_KINDS.includes(target.kind)) {
-      state.discovered += 1;
-      addLog(`${target.name} surveyed — +${target.ore} ore. (${state.discovered}/${MISSION.sites})`);
-      events |= EVENT_DISCOVER;
-    } else if (target.kind === 'beacon') {
-      const rift = bodyById('rift');
-      rift.revealed = true;
-      addLog('Beacon decoded — a hidden site revealed: Whisper Rift.');
-      events |= EVENT_DISCOVER;
-    } else {
-      addLog(`${target.name} scanned.`);
+  // --- Drag, speed cap, integrate.
+  const dragFactor = Math.exp(-SHIP_DRAG * dt);
+  ship.vx *= dragFactor;
+  ship.vy *= dragFactor;
+  const speed = Math.hypot(ship.vx, ship.vy);
+  if (speed > SHIP_MAX_SPEED) {
+    ship.vx = (ship.vx / speed) * SHIP_MAX_SPEED;
+    ship.vy = (ship.vy / speed) * SHIP_MAX_SPEED;
+  }
+  ship.x += ship.vx * dt;
+  ship.y += ship.vy * dt;
+
+  // Keep the ship inside the field.
+  if (ship.x < SHIP_RADIUS) { ship.x = SHIP_RADIUS; if (ship.vx < 0) ship.vx = 0; }
+  if (ship.x > 1280 - SHIP_RADIUS) { ship.x = 1280 - SHIP_RADIUS; if (ship.vx > 0) ship.vx = 0; }
+  if (ship.y < SHIP_RADIUS) { ship.y = SHIP_RADIUS; if (ship.vy < 0) ship.vy = 0; }
+  if (ship.y > 720 - SHIP_RADIUS) { ship.y = 720 - SHIP_RADIUS; if (ship.vy > 0) ship.vy = 0; }
+
+  // --- Bodies are solid: slide around them instead of flying through.
+  for (const body of world.bodies) {
+    const dx = ship.x - body.x;
+    const dy = ship.y - body.y;
+    const dist = Math.hypot(dx, dy);
+    const minDist = body.r + SHIP_RADIUS;
+    if (dist < minDist && dist > 0.0001) {
+      const nx = dx / dist;
+      const ny = dy / dist;
+      ship.x = body.x + nx * minDist;
+      ship.y = body.y + ny * minDist;
+      // Remove the velocity component pushing into the body (slide).
+      const into = ship.vx * nx + ship.vy * ny;
+      if (into < 0) {
+        ship.vx -= into * nx;
+        ship.vy -= into * ny;
+      }
     }
-    return events;
   }
 
-  /**
-   * One fixed step. `thrust` is the wanted thrust vector (x and y each -1..1). With
-   * `harmless` set (the title screen's backdrop) the planets drift but nothing is spent,
-   * found or lost.
-   */
-  function step(dt, thrust, harmless) {
-    let events = 0;
-    // Remember the pose before this step so the renderer can interpolate.
-    ship.px = ship.x;
-    ship.py = ship.y;
-    ship.pangle = ship.angle;
-    for (const body of bodies) {
-      body.angle += body.spin * dt;
-    }
-    placeBodies();
-    for (const p of particles) {
-      if (!p.active) continue;
-      p.life -= dt;
-      if (p.life <= 0) {
-        p.active = false;
-        continue;
-      }
-      p.x += p.vx * dt;
-      p.y += p.vy * dt;
-    }
-    if (state.scanFlash !== null) {
-      state.scanFlash.t -= dt;
-      if (state.scanFlash.t <= 0) state.scanFlash = null;
-    }
-    if (state.scanCooldown > 0) state.scanCooldown -= dt;
-    if (state.status !== 'playing') return events;
-
-    state.elapsed += dt;
-    if (!harmless) state.timeLeft = Math.max(0, state.timeLeft - dt);
-
-    const magnitude = Math.min(1, Math.sqrt(thrust.x * thrust.x + thrust.y * thrust.y));
-    ship.thrusting = magnitude > 0.05 && state.fuel > 0;
-    if (ship.thrusting && !harmless) {
-      ship.vx += thrust.x * SHIP.accel * dt;
-      ship.vy += thrust.y * SHIP.accel * dt;
-      state.fuel = Math.max(0, state.fuel - SHIP.fuelBurn * magnitude * dt);
-      spawnExhaust();
-    }
-    const drag = Math.exp(-SHIP.drag * dt);
-    ship.vx *= drag;
-    ship.vy *= drag;
-    const speed = speedOf(ship);
-    if (speed > SHIP.maxSpeed) {
-      ship.vx = (ship.vx / speed) * SHIP.maxSpeed;
-      ship.vy = (ship.vy / speed) * SHIP.maxSpeed;
-    }
-    ship.x += ship.vx * dt;
-    ship.y += ship.vy * dt;
-    if (ship.x < SHIP.radius) {
-      ship.x = SHIP.radius;
-      ship.vx = Math.abs(ship.vx) * 0.3;
-    } else if (ship.x > FIELD.width - SHIP.radius) {
-      ship.x = FIELD.width - SHIP.radius;
-      ship.vx = -Math.abs(ship.vx) * 0.3;
-    }
-    if (ship.y < SHIP.radius) {
-      ship.y = SHIP.radius;
-      ship.vy = Math.abs(ship.vy) * 0.3;
-    } else if (ship.y > FIELD.height - SHIP.radius) {
-      ship.y = FIELD.height - SHIP.radius;
-      ship.vy = -Math.abs(ship.vy) * 0.3;
-    }
-
-    // A scan needs the ship to hold still in range for its channel; drifting out cancels it.
-    if (state.scanTarget !== null) {
-      const target = state.scanTarget;
-      if (distance(ship.x, ship.y, target.x, target.y) <= target.radius + SCAN_REACH) {
-        state.scanProgress += dt / SCAN_CHANNEL;
-        if (state.scanProgress >= 1) events |= completeScan();
-      } else {
-        state.scanTarget = null;
-        state.scanProgress = 0;
-      }
-    }
-
-    // Bodies are solid: the ship slides around them instead of flying through.
-    for (const body of [...bodies, { x: SUN.x, y: SUN.y, radius: SUN.radius }]) {
-      const dx = ship.x - body.x;
-      const dy = ship.y - body.y;
-      const dist = Math.hypot(dx, dy);
-      const minDist = body.radius + SHIP.radius;
-      if (dist > 0 && dist < minDist) {
-        const nx = dx / dist;
-        const ny = dy / dist;
-        ship.x = body.x + nx * minDist;
-        ship.y = body.y + ny * minDist;
-        const into = ship.vx * nx + ship.vy * ny;
-        if (into < 0) {
-          ship.vx -= into * nx;
-          ship.vy -= into * ny;
-        }
-      }
-    }
-
-    // The nose turns toward the direction of travel gradually (SHIP.turnRate), not in a
-    // snap: a snapping nose was one of the things that made the flight look jerky.
-    const moving = speedOf(ship);
-    if (moving > 25) {
-      const wanted = Math.atan2(ship.vy, ship.vx);
-      let diff = wanted - ship.angle;
-      while (diff > Math.PI) diff -= Math.PI * 2;
-      while (diff < -Math.PI) diff += Math.PI * 2;
-      ship.angle += diff * Math.min(1, SHIP.turnRate * dt);
-    }
-
-    if (!harmless && state.fuel <= FUEL.low && !lowFuelWarned) {
-      lowFuelWarned = true;
-      addLog('Fuel low — find a depot or return to Harborlight.');
-      events |= EVENT_LOW_FUEL;
-    }
-    if (!harmless && state.fuel > FUEL.low + 10) lowFuelWarned = false;
-
-    // Docking: slow near a station or depot refuels; home with a full survey wins.
-    let docked = null;
-    for (const body of bodies) {
-      if (body.kind !== 'station' && body.kind !== 'depot') continue;
-      if (distance(ship.x, ship.y, body.x, body.y) <= body.radius + DOCK_REACH && speedOf(ship) < DOCK_SPEED) {
-        docked = body;
+  // --- Docking: slow and close to a station or depot, not thrusting.
+  const currentSpeed = Math.hypot(ship.vx, ship.vy);
+  world.dockedId = null;
+  if (!ship.thrusting && currentSpeed < DOCK_MAX_SPEED) {
+    for (const body of world.bodies) {
+      if (!body.refuel) continue;
+      const dist = Math.hypot(body.x - ship.x, body.y - ship.y);
+      if (dist < body.r + DOCK_REACH) {
+        world.dockedId = body.id;
         break;
       }
     }
-    if (docked !== null && !harmless) {
-      if (state.docked === null) {
-        addLog(`Docked at ${docked.name}.`);
-        events |= EVENT_DOCK;
-      }
-      state.docked = docked;
-      state.fuel = Math.min(FUEL.max, state.fuel + FUEL.refill * dt);
-      if (docked.kind === 'station' && state.discovered >= MISSION.sites) {
-        state.status = 'won';
-        state.score = state.ore + Math.ceil(state.timeLeft) + Math.floor(state.fuel / 2);
-        addLog(`Survey complete — ${state.ore} ore brought home.`);
-        return events | EVENT_WIN | EVENT_OVER;
-      }
-    } else {
-      state.docked = null;
+  }
+  if (world.dockedId) {
+    // Hold station and refuel.
+    ship.vx = 0;
+    ship.vy = 0;
+    const wasFull = world.fuel >= FUEL_MAX - 0.01;
+    world.fuel = Math.min(FUEL_MAX, world.fuel + FUEL_REFILL * dt);
+    if (!wasFull && world.fuel >= FUEL_MAX - 0.01) {
+      const body = bodyById(world, world.dockedId);
+      addLog(world, `Tanks full at ${body ? body.name : 'station'}.`);
     }
-
-    if (!harmless && state.fuel <= 0 && speedOf(ship) < 15) {
-      state.status = 'stranded';
-      addLog('Out of fuel, adrift. The survey ends here.');
-      return events | EVENT_OVER;
+    // Win: docked at Harborlight with every site surveyed. If the hidden
+    // Whisper Rift has been revealed, it must be surveyed too before the
+    // mission can end — otherwise docking home to refuel would cut the
+    // mission short before its 50 ORE are collected.
+    const rift = bodyById(world, 'rift');
+    const riftDone = !rift || !rift.revealed || rift.surveyed;
+    if (world.dockedId === 'home' && surveyedCount(world) >= SITE_IDS.length && riftDone) {
+      endMission(world, true, '');
+      return;
     }
-    if (!harmless && state.timeLeft <= 0) {
-      state.status = 'timeout';
-      addLog('The survey window closed.');
-      return events | EVENT_OVER;
-    }
-    return events;
   }
 
-  reset();
-  return {
-    state,
-    reset,
-    step,
-    tryScan,
-    nearestDiscoveryTarget,
-    nearestRefuel,
-    inScanRange,
-    bodyById,
-    speedOf: () => speedOf(ship),
-  };
+  // --- Scanning: hold the scan key in range of a scannable body.
+  world.scanTarget = null;
+  let nearest = null;
+  let nearestDist = Infinity;
+  for (const body of world.bodies) {
+    if (!isScannable(body)) continue;
+    const dist = Math.hypot(body.x - ship.x, body.y - ship.y);
+    if (dist < body.r + SCAN_REACH && dist < nearestDist) {
+      nearest = body;
+      nearestDist = dist;
+    }
+  }
+  world.scanTarget = nearest;
+  if (world.scan.cooldown > 0) world.scan.cooldown -= dt;
+
+  if (input.scan && nearest && world.scan.cooldown <= 0) {
+    if (world.scan.targetId !== nearest.id) {
+      world.scan.targetId = nearest.id;
+      world.scan.progress = 0;
+    }
+    world.scan.progress += dt;
+    if (Math.floor(world.scan.progress * 4) !== Math.floor((world.scan.progress - dt) * 4)) {
+      world.events.push('scan-tick');
+    }
+    if (world.scan.progress >= SCAN_CHANNEL) {
+      // Survey complete.
+      nearest.surveyed = true;
+      world.ore += nearest.ore;
+      world.scan.targetId = null;
+      world.scan.progress = 0;
+      world.scan.cooldown = SCAN_COOLDOWN;
+      world.flash = { x: nearest.x, y: nearest.y, r: nearest.r + 4, alpha: 0.9 };
+      spawnParticles(world, nearest.x, nearest.y, 26, '#8ef2ff', 90, 0.9);
+      addLog(world, `Surveyed ${nearest.name} — +${nearest.ore} ORE.`);
+      world.events.push('discovery');
+      if (nearest.id === 'beacon') {
+        const rift = bodyById(world, 'rift');
+        if (rift) {
+          rift.revealed = true;
+          addLog(world, 'First Light reveals a hidden anomaly: the Whisper Rift!');
+        }
+      }
+    }
+  } else {
+    world.scan.targetId = null;
+    world.scan.progress = 0;
+  }
+
+  // --- Stranded: out of fuel and barely moving, not docked.
+  const finalSpeed = Math.hypot(ship.vx, ship.vy);
+  if (world.fuel <= 0 && finalSpeed < STRANDED_SPEED && !world.dockedId) {
+    endMission(world, false, 'stranded without fuel');
+  }
+}
+
+export function formatClock(seconds) {
+  const s = Math.max(0, Math.ceil(seconds));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${m}:${String(r).padStart(2, '0')}`;
+}
+
+export function formatStamp(t) {
+  const total = Math.floor(t);
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
